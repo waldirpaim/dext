@@ -77,13 +77,16 @@ See the **[Delphi Compatibility Matrix](Delphi_Compatibility_Matrix.md)** for fe
 ### 1.4 JSON Engine (`Dext.Json`, `Dext.Json.Types`)
 - **TDextJson** — Static facade for serialization/deserialization with `Serialize<T>` and `Deserialize<T>`.
 - **Driver Architecture** — Pluggable `IDextJsonProvider` (`DextJsonDataObjects` default, `System.JSON` alternative). Drivers implement `CreateObject`, `CreateArray`, `Parse`.
-- **TJsonSettings (Fluent Record API)** — Immutable configuration via chaining: `.CamelCase`, `.SnakeCase`, `.PascalCase`, `.EnumAsString`, `.EnumAsNumber`, `.IgnoreNullValues`, `.CaseInsensitive`, `.ISODateFormat`, `.UnixTimestamp`, `.CustomDateFormat(fmt)`, `.ServiceProvider(p)`.
+- **TJsonSettings (Fluent Record API)** — Immutable configuration via chaining: `.CamelCase`, `.SnakeCase`, `.PascalCase`, `.EnumAsString`, `.EnumAsNumber`, `.IgnoreNullValues`, `.CaseInsensitive`, `.ISODateFormat`, `.UnixTimestamp`, `.CustomDateFormat(fmt)`, `.BytesAsBase64(b)`, `.ServiceProvider(p)`.
 - **Automatic Casing** (`TCaseStyle`) — 5 modes: `CaseInherit`, `Unchanged`, `CamelCase`, `PascalCase`, `SnakeCase`. Automatically applied during serialization.
 - **Enum Serialization** (`TEnumStyle`) — `AsString` (RTTI enum name, the default) or `AsNumber` (ordinal), the same for classes, records, arrays and lists; reading accepts both. To keep numbers everywhere: `JsonDefaultSettings(TJsonSettings.Default.EnumAsNumber)`.
 - **Date Formats** (`TDateFormat`) — `ISO8601`, `UnixTimestamp`, `CustomFormat`. Default: `yyyy-mm-dd"T"hh:nn:ss.zzz`.
+- **Binary Data** — `TBytes` (and any dynamic array of `Byte`) is written as a Base64 string on one line, with padding (RFC 4648, OpenAPI `format: byte`), in classes, records, arrays, lists and as the root. Reading accepts Base64 (also URL alphabet, without padding, with MIME line breaks) and an array of numbers 0..255; anything else raises, naming the field. `.BytesAsBase64(False)` writes the array of numbers.
+- **Format Attributes** — `[JsonFormat]` (dates, invariant settings, read back with the format), `[JsonString]` (numbers and Boolean as strings), `[JsonNumber]` (a string as a number; empty is `null`), `[JsonBoolean]` (integers as `true`/`false`), on class properties and record fields, writing and reading; an attribute on the wrong type, two on one member or an unreadable format raise when the plan is built.
 - **DOM Abstraction** — `IDextJsonNode`, `IDextJsonObject`, `IDextJsonArray` with strong typing (6 node types: Null, String, Number, Boolean, Object, Array).
+- **Dates in JSON** — with `TDateFormat.ISO8601` (the default) every serializer writes RFC 3339: a `TDateTime` as local time with its UTC offset `"2026-07-15T10:30:00.000+02:00"`, a `TDate` as `"2026-07-15"`, a `TTime` as `"10:30:00.000"`; reading converts `Z` and offsets to local time. `DateFormat` is used by `CustomFormat`. Functions in `Dext.Core.DateUtils`: `FormatJsonDateTime`, `FormatJsonDate`, `FormatJsonTime`, `TryParseJsonDateTime`, `TryParseJsonTime`.
 - **TJsonBuilder** — Fluent builder for programmatic JSON construction without strings.
-- **Attributes** — `[JsonName]` (rename field), `[JsonIgnore]` (exclude field), `[JsonCaseStyle]` (class-level override).
+- **Attributes** — `[JsonName]` (rename field), `[JsonIgnore]` (exclude field when writing and reading; `TJsonIgnoreMode.OnWrite`/`OnRead` for one direction only), `[JsonPublishedOnly]` (only published properties, both directions), `[JsonCaseStyle]` (class-level override).
 - **Architectural Profiles**:
   - **Dext DOM (IDextJsonNode)** — Optimized for 99% of use cases (REST APIs, Configs). High-speed random access and object manipulation via in-memory tree (DataObjects engine).
   - **Dext UTF-8 (Low-Level Streaming)** — Surgical tool for Big Data. Zero-allocation sequential processing of massive volumes (GBs) with constant memory footprint.
@@ -269,7 +272,7 @@ MVC-style, class-based endpoints discovered by RTTI — the counterpart to Minim
 
 ### 3.4 Routing Engine
 - **Dynamic Parameters** — Routes with `{id}`, `{slug}`, and type constraints.
-- **API Versioning** — `THeaderApiVersionReader`, `TQueryStringApiVersionReader`, `TPathApiVersionReader`, `TCompositeApiVersionReader` (composite strategy).
+- **API Versioning** — `THeaderApiVersionReader`, `TQueryStringApiVersionReader`, `TPathApiVersionReader`, `TCompositeApiVersionReader` (composite strategy). Routing: a route that declares the requested version wins over an unversioned route on the same path, whatever the registration order, and the unversioned route is the fallback; a version that no route on the path serves answers **HTTP 400** `application/problem+json` (`code`: `UnsupportedApiVersion`, or `ApiVersionUnspecified` when no version is sent), not 405.
 - **HTTP QUERY Discovery** — Automatic `OPTIONS` routing generating standard `Allow` and `Accept-Query` headers carrying configured query media types (e.g. `application/jsonpath`).
 - **Radix Tree (Trie) Routing Matching** — Path segment route scanning replaced with an optimized `TRouteNode` tree structure, achieving $O(L)$ path matching complexity (where $L$ is path segment depth) and deterministic route resolution.
 - **Backtracking Segment Traversal** — Fully supports literal matching, path parameters (`{param}`), and wildcard parameters with segment-by-segment backtracking to resolve overlaps.

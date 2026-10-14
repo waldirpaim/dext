@@ -1190,9 +1190,11 @@ begin
   Result := TValue.FromOrdinal(AType, V);
 end;
 
-// The ISO forms CastFromString reads ('yyyy-mm-dd', optionally followed by
-// 'T' or a space and 'hh:nn[:ss]', the rest ignored), checked instead of
-// defaulted; anything else goes to TryParseCommonDate.
+// The JSON forms first (TryParseJsonDateTime: milliseconds, and a 'Z' or
+// an offset converted to local time). Then the ISO forms CastFromString
+// reads ('yyyy-mm-dd', optionally followed by 'T' or a space and
+// 'hh:nn[:ss]', the rest ignored), checked instead of defaulted; anything
+// else goes to TryParseCommonDate.
 function TryStrictDateTime(const AText: string; out ADate: TDateTime): Boolean;
 var
   S: string;
@@ -1200,6 +1202,8 @@ var
   T: TDateTime;
 begin
   S := AText.Trim;
+  if TryParseJsonDateTime(S, ADate) then
+    Exit(True);
   if (Length(S) >= 10) and (S[5] = '-') and (S[8] = '-') then
   begin
     Result := False;
@@ -1364,6 +1368,18 @@ begin
   else
     Result := TReflection.CastFromString(AText, AType);
   end;
+end;
+
+/// <summary>True for a field that the JSON does not set: [JsonIgnore] or
+///   [JsonIgnore(TJsonIgnoreMode.OnRead)].</summary>
+function IgnoredOnRead(AField: TRttiField): Boolean;
+var
+  Attr: TCustomAttribute;
+begin
+  for Attr in AField.GetAttributes do
+    if (Attr is JsonIgnoreAttribute) and JsonIgnoreAttribute(Attr).IgnoresRead then
+      Exit(True);
+  Result := False;
 end;
 
 /// <summary>True for the field types the strict conversions handle. The
@@ -1613,8 +1629,9 @@ begin
               begin
                 FoundInBody := False;
                 
-                // First, try to find in JSON body
-                if (BodyJsonObj <> nil) then
+                // First, try to find in JSON body (not for a field the JSON
+                // must not set: [JsonIgnore] / [JsonIgnore(OnRead)])
+                if (BodyJsonObj <> nil) and not IgnoredOnRead(Field) then
                 begin
                   // Try to find the field (case-insensitive)
                   JsonFieldName := FieldName;
