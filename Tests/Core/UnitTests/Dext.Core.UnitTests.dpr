@@ -1,8 +1,9 @@
-program Dext.Core.UnitTests;
+﻿program Dext.Core.UnitTests;
 
 {$APPTYPE CONSOLE}
 
 uses
+
   Dext.MM,
   Dext.Core.Debug,
   System.SysUtils,
@@ -40,6 +41,9 @@ uses
   Dext.MM.Tests in 'Dext.MM.Tests.pas',
   Dext.Json.Nullable.Tests in 'Dext.Json.Nullable.Tests.pas',
   Dext.Json.Dates.Tests in 'Dext.Json.Dates.Tests.pas',
+  Dext.Json.NoDate.Tests in 'Dext.Json.NoDate.Tests.pas',
+  Dext.Json.NullDates.Tests in 'Dext.Json.NullDates.Tests.pas',
+  Dext.RecordDefaults.Tests in 'Dext.RecordDefaults.Tests.pas',
   Dext.Json.RecordProperties.Tests in 'Dext.Json.RecordProperties.Tests.pas',
   Dext.Resilience.Tests in 'Dext.Resilience.Tests.pas',
   Dext.Validation.Fluent.Tests in 'Dext.Validation.Fluent.Tests.pas',
@@ -52,7 +56,9 @@ uses
   Dext.Bcd.Tests in 'Dext.Bcd.Tests.pas',
   Dext.FeatureFlags.Tests in '..\Dext.FeatureFlags.Tests.pas',
   Dext.Configuration.CommandLine.Tests in 'Dext.Configuration.CommandLine.Tests.pas',
-  Dext.Configuration.UserSecrets.Tests in 'Dext.Configuration.UserSecrets.Tests.pas';
+  Dext.Configuration.UserSecrets.Tests in 'Dext.Configuration.UserSecrets.Tests.pas',
+  Dext.Testing.Coverage.Lcov in '..\..\..\Sources\Testing\Dext.Testing.Coverage.Lcov.pas',
+  Dext.Testing.Coverage.Lcov.Tests in 'Dext.Testing.Coverage.Lcov.Tests.pas';
 
 begin
   SetConsoleCharSet();
@@ -82,6 +88,9 @@ begin
         TDextMMTests,
         TJsonNullableTests,
         TJsonDatesTests,
+        TJsonNoDateTests,
+        TJsonNullDatesTests,
+        TRecordDefaultsTests,
         TJsonInterfaceListTests,
         TJsonIssue108RegressionTests,
         TJsonIssue127RegressionTests,
@@ -106,7 +115,8 @@ begin
         TBoundedExecutorTests,
         TDextPoolTests,
         TBcdSupportTests,
-        TDextFeatureFlagsTests
+        TDextFeatureFlagsTests,
+        TLcovParserTests
       ]));
   except
     on E: Exception do

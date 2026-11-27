@@ -154,6 +154,8 @@ type
     destructor Destroy; override;
   end;
 
+  TDextIocpSession = class;
+
   /// <summary>
   ///   Raw response implementation wrapper for IOCP socket connection.
   /// </summary>
@@ -161,11 +163,15 @@ type
   private
     FSocket: TSocket;
     FHeadersSent: Boolean;
+    FFailed: Boolean;
     FStatusCode: Integer;
     FReason: string;
     FHeaders: TDictionary<string, string>;
     FHeaderBuffer: TBytes;
-    FFileBuffer: TBytes;
+    FBuffer: TBytes;
+    FSkip: Boolean;    // the socket completes immediate successes inline (no IOCP packet)
+    procedure InternalSend(const AData: TBytes);
+    procedure InternalSendParts(AHeaderLen: Integer);
   public
     /// <summary>Initializes a new IOCP response wrapper.</summary>
     /// <param name="ASocket">The raw socket descriptor.</param>
@@ -222,8 +228,65 @@ type
     Overlapped: TOverlapped;
     OpType: TIocpOpType;
     Socket: TSocket;
-    Buffer: array[0..16383] of Byte;
+    // The local and remote address written by AcceptEx (no data is received
+    // with the accept). Reads go straight into the session's accumulator.
+    AddrBuffer: array[0..2 * (SizeOf(TSockAddrIn) + 16) - 1] of Byte;
     BytesTransferred: DWORD;
+    Connection: Pointer;
+    Data: PByte;       // Heap send buffer, owned by this overlapped, freed on ioWrite
+    DataLen: Integer;
+    BodyRef: Pointer;  // A TBytes held by reference until the write completes (body sent without a copy)
+  end;
+
+  /// <summary>
+  ///   Maintains per-client connection state, accumulated read buffer and async I/O.
+  /// </summary>
+  TDextIocpSession = class
+  private
+    FEngine: TDextIocpEngine;
+    FSocket: TSocket;
+    FRemoteAddress: string;
+    FRemotePort: Word;
+    FLocalPort: Word;
+    FOverlapped: PIocpOverlapped;
+    FAccum: TBytes;
+    FAccumLen: Integer;  // bytes of FAccum in use; a read writes right after them
+    FSkip: Boolean;      // FILE_SKIP_COMPLETION_PORT_ON_SUCCESS set on the socket
+    // The request and response objects are kept for reuse by the next request
+    // on this connection, and the body of a request points into FAccum. A
+    // handler must not keep the request (or its body stream) after it
+    // returns: the next request on the connection overwrites them.
+    FReqObj: TDextIocpRequest;
+    FReqIntf: IDextRawRequest;
+    FRespObj: TDextIocpResponse;
+    FRespIntf: IDextRawResponse;
+    FConnIntf: IDextServerConnection;
+    FClosed: Boolean;
+    FClosing: Boolean;       // FIN sent after the last response: the rest is discarded
+    FContinueSent: Boolean;  // 100 Continue already sent for the current request
+    procedure SendRaw(const AText: string);
+    procedure Reject(AResult: TDextHttpParseResult; AStatus: Integer = 0);
+    procedure BeginClose;
+  public
+    constructor Create(
+      AEngine: TDextIocpEngine;
+      ASocket: TSocket;
+      const ARemoteAddress: string;
+      ARemotePort, ALocalPort: Word;
+      AOverlapped: PIocpOverlapped
+    );
+    destructor Destroy; override;
+
+    function PostRecv: Boolean;
+    procedure CloseSession;
+
+    property Socket: TSocket read FSocket;
+    property RemoteAddress: string read FRemoteAddress;
+    property RemotePort: Word read FRemotePort;
+    property LocalPort: Word read FLocalPort;
+    property Accum: TBytes read FAccum write FAccum;
+    property ConnIntf: IDextServerConnection read FConnIntf;
+    property IsClosed: Boolean read FClosed;
   end;
 
   /// <summary>
@@ -315,6 +378,86 @@ const
   WSAID_ACCEPTEX: TGUID = '{b5367df1-cbac-11cf-95ca-00805f48a192}';
   WSAID_GETACCEPTEXSOCKADDRS: TGUID = '{b5367df2-cbac-11cf-95ca-00805f48a192}';
   SIO_GET_EXTENSION_FUNCTION_POINTER = $C8000006;
+
+threadvar
+  GDateSecond: Int64;
+  GDateText: string;
+
+/// <summary>
+///   The HTTP Date header value (RFC 9110 IMF-fixdate, e.g.
+///   'Wed, 05 Nov 2026 08:00:00 GMT'), built once per second per thread.
+/// </summary>
+function HttpDateNow: string;
+const
+  Days: array[0..6] of string = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat');
+  Months: array[1..12] of string = ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec');
+var
+  FT: TFileTime;
+  ST: TSystemTime;
+  Second: Int64;
+begin
+  GetSystemTimeAsFileTime(FT);
+  Second := ((Int64(FT.dwHighDateTime) shl 32) or FT.dwLowDateTime) div 10000000;
+  if (Second <> GDateSecond) or (GDateText = '') then
+  begin
+    FileTimeToSystemTime(FT, ST);
+    GDateText := Format('%s, %.2d %s %.4d %.2d:%.2d:%.2d GMT',
+      [Days[ST.wDayOfWeek], ST.wDay, Months[ST.wMonth], ST.wYear,
+       ST.wHour, ST.wMinute, ST.wSecond]);
+    GDateSecond := Second;
+  end;
+  Result := GDateText;
+end;
+
+const
+  // The accumulator of a connection starts at IOCP_RECV_INITIAL bytes and a
+  // read always has at least IOCP_RECV_MIN_FREE bytes to write into (it
+  // doubles otherwise). An idle keep-alive connection keeps only this.
+  IOCP_RECV_INITIAL = 8192;
+  IOCP_RECV_MIN_FREE = 4096;
+
+const
+  // mswsock.h: an AcceptEx socket inherits the listening socket's properties
+  // only with this option; without it shutdown, getpeername and getsockname
+  // fail with WSAENOTCONN.
+  SO_UPDATE_ACCEPT_CONTEXT = $700B;
+  FILE_SKIP_COMPLETION_PORT_ON_SUCCESS = $1;
+  FILE_SKIP_SET_EVENT_ON_HANDLE = $2;
+
+function SetFileCompletionNotificationModes(FileHandle: THandle; Flags: UCHAR): BOOL; stdcall;
+  external kernel32 name 'SetFileCompletionNotificationModes';
+
+function SetSkipCompletionPortOnSuccess(ASocket: TSocket): Boolean;
+var
+  Info: WSAPROTOCOL_INFOW;
+  Len: Integer;
+begin
+  // Only on a socket of an IFS provider: with a layered (non-IFS) service
+  // provider a completion packet is still queued for an immediate success,
+  // and the inline finish would then run twice for the same operation.
+  Result := False;
+  Len := SizeOf(Info);
+  FillChar(Info, SizeOf(Info), 0);
+  if getsockopt(ASocket, SOL_SOCKET, SO_PROTOCOL_INFOW, PAnsiChar(@Info), Len) <> 0 then
+    Exit;
+  if (Info.dwServiceFlags1 and XP1_IFS_HANDLES) = 0 then
+    Exit;
+  Result := SetFileCompletionNotificationModes(THandle(ASocket),
+    FILE_SKIP_COMPLETION_PORT_ON_SUCCESS or FILE_SKIP_SET_EVENT_ON_HANDLE);
+end;
+
+procedure FreeWriteOverlapped(O: PIocpOverlapped);
+begin
+  if Assigned(O^.Data) then
+  begin
+    FreeMem(O^.Data);
+    O^.Data := nil;
+  end;
+  if O^.BodyRef <> nil then
+    TBytes(O^.BodyRef) := nil;
+  Dispose(O);
+end;
 
 { TDextIocpConnection }
 
@@ -599,8 +742,11 @@ procedure TDextIocpResponse.Init(ASocket: TSocket);
 begin
   FSocket := ASocket;
   FHeadersSent := False;
+  FFailed := False;
   FStatusCode := 200;
   FReason := 'OK';
+  FBuffer := nil;
+  FHeaderBuffer := nil;
   if FHeaders = nil then
     FHeaders := TDictionary<string, string>.Create
   else
@@ -613,18 +759,114 @@ begin
   inherited;
 end;
 
+procedure TDextIocpResponse.InternalSend(const AData: TBytes);
+var
+  O: PIocpOverlapped;
+  WsaBuf: TWsaBuf;
+  Bytes: DWORD;
+  Ret: Integer;
+begin
+  if FFailed or (Length(AData) = 0) then Exit;
+  if FSocket = INVALID_SOCKET then
+  begin
+    FFailed := True;
+    Exit;
+  end;
+
+  New(O);
+  FillChar(O^, SizeOf(TIocpOverlapped), 0);
+  GetMem(O^.Data, Length(AData));
+  Move(AData[0], O^.Data^, Length(AData));
+  O^.DataLen := Length(AData);
+  O^.OpType := ioWrite;
+  O^.Socket := FSocket;
+  O^.Connection := nil;
+
+  WsaBuf.buf := PAnsiChar(O^.Data);
+  WsaBuf.len := Length(AData);
+  Bytes := 0;
+
+  {$IF CompilerVersion > 35.0}
+  Ret := WSASend(FSocket, @WsaBuf, 1, @Bytes, 0, LPWSAOVERLAPPED(@O^.Overlapped), nil);
+  {$ELSE}
+  Ret := WSASend(FSocket, @WsaBuf, 1, Bytes, 0, LPWSAOVERLAPPED(@O^.Overlapped), nil);
+  {$IFEND}
+
+  if Ret = 0 then
+  begin
+    // Completed at once: with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS no packet
+    // will be queued, so the buffer is released here.
+    if FSkip then
+      FreeWriteOverlapped(O);
+  end
+  else if WSAGetLastError <> WSA_IO_PENDING then
+  begin
+    FreeWriteOverlapped(O);
+    FFailed := True;
+  end;
+end;
+
+procedure TDextIocpResponse.InternalSendParts(AHeaderLen: Integer);
+var
+  O: PIocpOverlapped;
+  WsaBufs: array[0..1] of TWsaBuf;
+  Count: DWORD;
+  Bytes: DWORD;
+  Ret: Integer;
+begin
+  if FFailed or (AHeaderLen = 0) then Exit;
+  if FSocket = INVALID_SOCKET then
+  begin
+    FFailed := True;
+    Exit;
+  end;
+
+  New(O);
+  FillChar(O^, SizeOf(TIocpOverlapped), 0);
+  // The headers are small: copied. The body is held by reference until done.
+  GetMem(O^.Data, AHeaderLen);
+  Move(FHeaderBuffer[0], O^.Data^, AHeaderLen);
+  O^.DataLen := AHeaderLen;
+  O^.OpType := ioWrite;
+  O^.Socket := FSocket;
+  O^.Connection := nil;
+
+  WsaBufs[0].buf := PAnsiChar(O^.Data);
+  WsaBufs[0].len := AHeaderLen;
+  Count := 1;
+  if Length(FBuffer) > 0 then
+  begin
+    TBytes(O^.BodyRef) := FBuffer;
+    WsaBufs[1].buf := PAnsiChar(@FBuffer[0]);
+    WsaBufs[1].len := Length(FBuffer);
+    Count := 2;
+  end;
+  Bytes := 0;
+
+  {$IF CompilerVersion > 35.0}
+  Ret := WSASend(FSocket, @WsaBufs[0], Count, @Bytes, 0, LPWSAOVERLAPPED(@O^.Overlapped), nil);
+  {$ELSE}
+  Ret := WSASend(FSocket, @WsaBufs[0], Count, Bytes, 0, LPWSAOVERLAPPED(@O^.Overlapped), nil);
+  {$IFEND}
+
+  if Ret = 0 then
+  begin
+    if FSkip then
+      FreeWriteOverlapped(O);
+  end
+  else if WSAGetLastError <> WSA_IO_PENDING then
+  begin
+    FreeWriteOverlapped(O);
+    FFailed := True;
+  end;
+end;
+
 procedure TDextIocpResponse.Close;
-begin
-  Flush;
-end;
+var
+  Pair: TPair<string, string>;
+  BufferOffset: Integer;
+  HeaderLen: Integer;
 
-procedure TDextIocpResponse.Flush;
-begin
-  if not FHeadersSent then
-    SendHeaders;
-end;
-
-procedure TDextIocpResponse.SendHeaders;
   procedure EnsureCapacity(ARequired: Integer);
   var
     NewCapacity: Integer;
@@ -655,16 +897,17 @@ procedure TDextIocpResponse.SendHeaders;
     end;
   end;
 
-var
-  Pair: TPair<string, string>;
-  WsaBuf: TWsaBuf;
-  BytesSent: DWORD;
-  BufferOffset: Integer;
 begin
-  if FHeadersSent then Exit;
+  Flush;
+  if FFailed then Exit;
 
   if not FHeaders.ContainsKey('Content-Type') then
     FHeaders.Add('Content-Type', 'text/plain');
+  if not FHeaders.ContainsKey('Content-Length') then
+    FHeaders.AddOrSetValue('Content-Length', IntToStr(Length(FBuffer)));
+  // HTTP/1.1 requires an origin server with a clock to send Date (RFC 9110 6.6.1).
+  if not FHeaders.ContainsKey('Date') then
+    FHeaders.Add('Date', HttpDateNow);
 
   BufferOffset := 0;
   EnsureCapacity(512);
@@ -684,15 +927,24 @@ begin
 
   AppendStr(#13#10, BufferOffset);
 
-  WsaBuf.len := BufferOffset;
-  WsaBuf.buf := @FHeaderBuffer[0];
+  HeaderLen := BufferOffset;
+  // Headers and body go out as two buffers; the body is held by reference
+  // until the send completes (no copies).
+  InternalSendParts(HeaderLen);
+  FBuffer := nil;
+  FHeaderBuffer := nil;
+  // Connection remains open for HTTP/1.1 keep-alive
+end;
 
-  {$IF CompilerVersion > 35.0}
-  WSASend(FSocket, @WsaBuf, 1, @BytesSent, 0, nil, nil);
-  {$ELSE}
-  WSASend(FSocket, @WsaBuf, 1, BytesSent, 0, nil, nil);
-  {$IFEND}
+procedure TDextIocpResponse.Flush;
+begin
+  if not FHeadersSent then
+    FHeadersSent := True;
+end;
 
+procedure TDextIocpResponse.SendHeaders;
+begin
+  if FHeadersSent then Exit;
   FHeadersSent := True;
 end;
 
@@ -716,56 +968,200 @@ end;
 
 procedure TDextIocpResponse.Write(const ABuffer: TBytes; AOffset, ACount: Integer);
 var
-  WsaBuf: TWsaBuf;
-  BytesSent: DWORD;
+  OldLen: Integer;
 begin
-  if not FHeadersSent then
-    SendHeaders;
-
-  if ACount <= 0 then Exit;
-
-  WsaBuf.len := ACount;
-  WsaBuf.buf := @ABuffer[AOffset];
-
-  {$IF CompilerVersion > 35.0}
-  WSASend(FSocket, @WsaBuf, 1, @BytesSent, 0, nil, nil);
-  {$ELSE}
-  WSASend(FSocket, @WsaBuf, 1, BytesSent, 0, nil, nil);
-  {$IFEND}
+  if (ACount <= 0) or FFailed then Exit;
+  OldLen := Length(FBuffer);
+  SetLength(FBuffer, OldLen + ACount);
+  Move(ABuffer[AOffset], FBuffer[OldLen], ACount);
 end;
 
 procedure TDextIocpResponse.WriteFile(const APath: string; AOffset, ACount: Int64);
 var
   FileStream: TFileStream;
   Remaining: Int64;
-  Chunk: Integer;
+  OldLen: Integer;
 begin
-  if not FHeadersSent then
-    SendHeaders;
-
+  if FFailed then Exit;
   FileStream := TFileStream.Create(APath, fmOpenRead or fmShareDenyWrite);
   try
     FileStream.Position := AOffset;
     Remaining := ACount;
     if Remaining <= 0 then
       Remaining := FileStream.Size - AOffset;
+    if Remaining <= 0 then Exit;
 
-    if Length(FFileBuffer) < 32768 then
-      SetLength(FFileBuffer, 32768);
-    while Remaining > 0 do
-    begin
-      if Remaining > Length(FFileBuffer) then
-        Chunk := Length(FFileBuffer)
-      else
-        Chunk := Remaining;
-
-      FileStream.ReadBuffer(FFileBuffer[0], Chunk);
-      Write(FFileBuffer, 0, Chunk);
-      Remaining := Remaining - Chunk;
-    end;
+    OldLen := Length(FBuffer);
+    SetLength(FBuffer, OldLen + Remaining);
+    FileStream.ReadBuffer(FBuffer[OldLen], Remaining);
   finally
     FileStream.Free;
   end;
+end;
+
+{ TDextIocpSession }
+
+constructor TDextIocpSession.Create(
+  AEngine: TDextIocpEngine;
+  ASocket: TSocket;
+  const ARemoteAddress: string;
+  ARemotePort, ALocalPort: Word;
+  AOverlapped: PIocpOverlapped
+);
+begin
+  inherited Create;
+  FEngine := AEngine;
+  FSocket := ASocket;
+  FRemoteAddress := ARemoteAddress;
+  FRemotePort := ARemotePort;
+  FLocalPort := ALocalPort;
+  FOverlapped := AOverlapped;
+  FOverlapped^.Connection := Self;
+  FAccum := nil;
+  FClosed := False;
+  FConnIntf := TDextIocpConnection.Create(FSocket, FRemoteAddress, FRemotePort, FLocalPort);
+end;
+
+destructor TDextIocpSession.Destroy;
+begin
+  CloseSession;
+  FReqIntf := nil;
+  FRespIntf := nil;
+  FConnIntf := nil;
+  FAccum := nil;
+  inherited;
+end;
+
+procedure TDextIocpSession.CloseSession;
+begin
+  if not FClosed then
+  begin
+    FClosed := True;
+    if FSocket <> INVALID_SOCKET then
+    begin
+      closesocket(FSocket);
+      FSocket := INVALID_SOCKET;
+    end;
+    if Assigned(FEngine) then
+    begin
+      TInterlocked.Decrement(FEngine.FActiveConnections);
+      if Assigned(FEngine.FOnDisconnection) and Assigned(FConnIntf) then
+      begin
+        try
+          FEngine.FOnDisconnection(FConnIntf);
+        except
+        end;
+      end;
+      if (FEngine.FOptions.MaxConnections > 0) and FEngine.FRunning then
+        FEngine.QueueAccept;
+    end;
+  end;
+end;
+
+function TDextIocpSession.PostRecv: Boolean;
+var
+  WsaBuf: TWsaBuf;
+  Bytes, Flags: DWORD;
+  Ret, NewLen: Integer;
+begin
+  if FClosed or (FSocket = INVALID_SOCKET) or (not FEngine.FRunning) then
+  begin
+    Result := False;
+    Exit;
+  end;
+
+  FillChar(FOverlapped^.Overlapped, SizeOf(TOverlapped), 0);
+  FOverlapped^.OpType := ioRead;
+  FOverlapped^.Socket := FSocket;
+  FOverlapped^.Connection := Self;
+
+  // The read goes straight into the accumulator, after the bytes still in use
+  // (no copy from a separate receive buffer). It grows here, never while a
+  // read is pending: there is at most one read per connection.
+  if Length(FAccum) - FAccumLen < IOCP_RECV_MIN_FREE then
+  begin
+    NewLen := Length(FAccum) * 2;
+    if NewLen < IOCP_RECV_INITIAL then
+      NewLen := IOCP_RECV_INITIAL;
+    while NewLen - FAccumLen < IOCP_RECV_MIN_FREE do
+      NewLen := NewLen * 2;
+    SetLength(FAccum, NewLen);
+  end;
+  WsaBuf.buf := PAnsiChar(@FAccum[FAccumLen]);
+  WsaBuf.len := Length(FAccum) - FAccumLen;
+  Bytes := 0;
+  Flags := 0;
+
+  Ret := WSARecv(FSocket, @WsaBuf, 1, Bytes, Flags, LPWSAOVERLAPPED(@FOverlapped^.Overlapped), nil);
+  if (Ret = 0) and FSkip then
+  begin
+    // Data already there: with FILE_SKIP_COMPLETION_PORT_ON_SUCCESS no packet is
+    // queued, so it is queued here and handled by the usual read path.
+    Result := PostQueuedCompletionStatus(FEngine.FIocp, Bytes, 0, POverlapped(FOverlapped));
+    if not Result then
+      CloseSession;
+  end
+  else if (Ret <> 0) and (WSAGetLastError <> WSA_IO_PENDING) then
+  begin
+    CloseSession;
+    Result := False;
+  end
+  else
+    Result := True;
+end;
+
+procedure TDextIocpSession.SendRaw(const AText: string);
+var
+  Resp: TDextIocpResponse;
+begin
+  Resp := TDextIocpResponse.Create(FSocket);
+  try
+    Resp.FSkip := FSkip;
+    Resp.InternalSend(TEncoding.ASCII.GetBytes(AText));
+  finally
+    Resp.Free;
+  end;
+end;
+
+procedure TDextIocpSession.BeginClose;
+begin
+  // FIN after the data already queued; the socket is closed when the peer
+  // closes its side (the read completes with 0 bytes).
+  FClosing := True;
+  FAccumLen := 0;
+  if FSocket <> INVALID_SOCKET then
+    shutdown(FSocket, SD_SEND);
+end;
+
+procedure TDextIocpSession.Reject(AResult: TDextHttpParseResult; AStatus: Integer);
+var
+  Resp: TDextIocpResponse;
+begin
+  if AStatus = 0 then
+    case AResult of
+      hprHeadersTooLarge: AStatus := 431;
+      hprVersionNotSupported: AStatus := 505;
+      hprNotImplemented: AStatus := 501;
+    else
+      AStatus := 400;
+    end;
+  Resp := TDextIocpResponse.Create(FSocket);
+  try
+    Resp.FSkip := FSkip;
+    case AStatus of
+      413: Resp.SetStatus(413, 'Content Too Large');
+      431: Resp.SetStatus(431, 'Request Header Fields Too Large');
+      501: Resp.SetStatus(501, 'Not Implemented');
+      505: Resp.SetStatus(505, 'HTTP Version Not Supported');
+    else
+      Resp.SetStatus(400, 'Bad Request');
+    end;
+    Resp.SetHeader('Connection', 'close');
+    Resp.Close;
+  finally
+    Resp.Free;
+  end;
+  BeginClose;
 end;
 
 { TDextIocpWorker }
@@ -785,43 +1181,101 @@ var
   CompletionKey: ULONG_PTR;
   IocpOverlapped: PIocpOverlapped;
   Ret: BOOL;
-  RecvRet: Integer;
   LocalAddr, RemoteAddr: PSockAddr;
   LocalAddrLen, RemoteAddrLen: Integer;
   RemoteAddress: string;
   LocalPort, RemotePort: Word;
-  Buffer: TBytes;
   Method, Path, Query: string;
   HeaderSegments: THeaderSegments;
   BodyOffset: Integer;
   ContentLength: Int64;
-  Connection: IDextServerConnection;
+  ReqBodyLen: Integer;
+  ConsumeLen: Integer;
   RawRequest: IDextRawRequest;
   RawResponse: IDextRawResponse;
+  Session: TDextIocpSession;
+  DataLen: Integer;
+  // The idle hook (DextWorkerIdle), read once: nil = wait as before.
+  Idle: TDextWorkerIdleProc;
+  WaitMs: Cardinal;
+  // Work handled since the last call of the idle hook.
+  Worked: Boolean;
+  ReqObj: TDextIocpRequest;
+  RespObj: TDextIocpResponse;
+  Parse: TDextHttpParseResult;
+  Info: TDextHttpRequestInfo;
+  CloseAfter: Boolean;
+  MaxHeader: Integer;
+  MaxBody: Int64;
 begin
   ApplyGroupAffinityToThread(GetCurrentThread, FAffinity);
+  Idle := DextWorkerIdle;
+  WaitMs := INFINITE;
+  if Assigned(Idle) and (DextWorkerIdleMs > 0) then
+    WaitMs := DextWorkerIdleMs;
+  Worked := False;
+
+  // The limits of the engine options (0 = none).
+  MaxHeader := FEngine.FOptions.MaxRequestHeaderSize;
+  MaxBody := FEngine.FOptions.MaxRequestBodySize;
 
   IocpOverlapped := nil;
 
-  while not Terminated and FEngine.FRunning do
+  while not Terminated do
   begin
     BytesTransferred := 0;
     CompletionKey := 0;
-    
+    IocpOverlapped := nil;
+
     Ret := GetQueuedCompletionStatus(
       FIocp,
       BytesTransferred,
       CompletionKey,
       POverlapped(IocpOverlapped),
-      INFINITE
+      WaitMs
     );
+
+    // The wait ran out with nothing dequeued (only with the idle hook: the
+    // wait is INFINITE otherwise).
+    if (not Ret) and (IocpOverlapped = nil) and (GetLastError = WAIT_TIMEOUT) then
+    begin
+      if Worked then
+      begin
+        Worked := False;
+        try
+          Idle;
+        except
+          // An exception from the hook must not end the worker.
+        end;
+      end;
+      Continue;
+    end;
+    Worked := True;
 
     if (not Ret) or (IocpOverlapped = nil) then
     begin
-      if IocpOverlapped <> nil then
-      begin
-        closesocket(IocpOverlapped.Socket);
-        Dispose(IocpOverlapped);
+      if IocpOverlapped = nil then
+        Break; // Sentinel sent by Stop() to terminate thread
+
+      case IocpOverlapped.OpType of
+        ioAccept:
+        begin
+          if IocpOverlapped.Socket <> INVALID_SOCKET then
+            closesocket(IocpOverlapped.Socket);
+          Dispose(IocpOverlapped);
+        end;
+        ioWrite:
+          FreeWriteOverlapped(IocpOverlapped);
+        ioRead:
+        begin
+          Session := TDextIocpSession(IocpOverlapped.Connection);
+          if Session <> nil then
+          begin
+            Session.CloseSession;
+            Session.Free;
+          end;
+          Dispose(IocpOverlapped);
+        end;
       end;
       Continue;
     end;
@@ -829,10 +1283,17 @@ begin
     case IocpOverlapped.OpType of
       ioAccept:
       begin
+        if not FEngine.FRunning then
+        begin
+          closesocket(IocpOverlapped.Socket);
+          Dispose(IocpOverlapped);
+          Continue;
+        end;
+
         // Process new client socket accepted
         // Load local/remote address info
         FEngine.FGetAcceptExSockaddrs(
-          @IocpOverlapped.Buffer[0],
+          @IocpOverlapped.AddrBuffer[0],
           0,
           SizeOf(TSockAddrIn) + 16,
           SizeOf(TSockAddrIn) + 16,
@@ -846,98 +1307,231 @@ begin
         RemotePort := ntohs(PSockAddrIn(RemoteAddr).sin_port);
         LocalPort := ntohs(PSockAddrIn(LocalAddr).sin_port);
 
-        // Associate socket with IOCP port
-        CreateIoCompletionPort(IocpOverlapped.Socket, FIocp, CompletionKey, 0);
+        setsockopt(IocpOverlapped.Socket, SOL_SOCKET, SO_UPDATE_ACCEPT_CONTEXT,
+          PAnsiChar(@FEngine.FListenSocket), SizeOf(FEngine.FListenSocket));
 
-        // Post zero-byte read to notify worker of incoming data
-        IocpOverlapped.OpType := ioRead;
-        IocpOverlapped.BytesTransferred := 0;
-        
-        // Setup raw read request
+        // Associate accepted client socket with IOCP port
+        if CreateIoCompletionPort(IocpOverlapped.Socket, FIocp, 0, 0) = 0 then
+        begin
+          closesocket(IocpOverlapped.Socket);
+          Dispose(IocpOverlapped);
+          FEngine.QueueAccept;
+          Continue;
+        end;
+
         TInterlocked.Increment(FEngine.FActiveConnections);
-        
-        // Spawn next accept queue
+
+        // Replenish the accept pool immediately
         FEngine.QueueAccept;
 
-        // Directly post read operation
-        // For simplicity in Phase 3, we execute synchronous recv
-        SetLength(Buffer, 8192);
-        RecvRet := recv(IocpOverlapped.Socket, Buffer[0], Length(Buffer), 0);
-        
+        Session := TDextIocpSession.Create(
+          FEngine,
+          IocpOverlapped.Socket,
+          RemoteAddress,
+          RemotePort,
+          LocalPort,
+          IocpOverlapped
+        );
+        // A send that completes at once queues no packet: it is finished
+        // inline instead of waking a worker for it (IFS providers only).
+        Session.FSkip := SetSkipCompletionPortOnSuccess(Session.Socket);
+
+        if Assigned(FEngine.FOnConnection) then
+        begin
+          try
+            FEngine.FOnConnection(Session.ConnIntf);
+          except
+          end;
+        end;
+
+        if not Session.PostRecv then
+        begin
+          Session.Free;
+          Dispose(IocpOverlapped);
+        end;
+      end;
+
+      ioRead:
+      begin
+        Session := TDextIocpSession(IocpOverlapped.Connection);
+        if Session = nil then
+        begin
+          Dispose(IocpOverlapped);
+          Continue;
+        end;
+
+        if BytesTransferred = 0 then
+        begin
+          // Graceful peer close
+          Session.CloseSession;
+          Session.Free;
+          Dispose(IocpOverlapped);
+          Continue;
+        end;
+
+        DataLen := Integer(BytesTransferred);
+        // The read wrote straight into the accumulator (PostRecv), after the
+        // bytes already there.
+        Inc(Session.FAccumLen, DataLen);
+
         if Assigned(FEngine.FConnectionHandler) then
         begin
-          Connection := TDextIocpConnection.Create(
-            IocpOverlapped.Socket, RemoteAddress, RemotePort, LocalPort);
           try
-            try
-              FEngine.FConnectionHandler.OnConnect(Connection as IDextTransportConnection);
-              
-              if RecvRet > 0 then
-                FEngine.FConnectionHandler.OnData(Connection as IDextTransportConnection, TByteSpan.Create(@Buffer[0], RecvRet));
-
-              while FEngine.FRunning do
-              begin
-                RecvRet := recv(IocpOverlapped.Socket, Buffer[0], Length(Buffer), 0);
-                if RecvRet <= 0 then
-                  Break;
-                FEngine.FConnectionHandler.OnData(Connection as IDextTransportConnection, TByteSpan.Create(@Buffer[0], RecvRet));
-              end;
-            except
-              on E: Exception do
-              begin
-                FEngine.FConnectionHandler.OnError(Connection as IDextTransportConnection, E);
-              end;
-            end;
-          finally
-            try
-              FEngine.FConnectionHandler.OnDisconnect(Connection as IDextTransportConnection);
-            except
-            end;
-            closesocket(IocpOverlapped.Socket);
-            TInterlocked.Decrement(FEngine.FActiveConnections);
-            Dispose(IocpOverlapped);
+            FEngine.FConnectionHandler.OnData(
+              Session.ConnIntf as IDextTransportConnection,
+              TByteSpan.Create(@Session.FAccum[Session.FAccumLen - DataLen], DataLen)
+            );
+          except
+            on E: Exception do
+              FEngine.FConnectionHandler.OnError(Session.ConnIntf as IDextTransportConnection, E);
           end;
+          // The handler got the bytes as a span: the space is free again.
+          Session.FAccumLen := 0;
         end
         else
         begin
-          if RecvRet > 0 then
+          // HTTP handling loop for pipelining or partial requests
+          while Session.FAccumLen > 0 do
           begin
-            if TDextIocpHttpParser.TryParseRequest(
-              Buffer,
-              RecvRet,
+            if Session.FClosing then
+            begin
+              // The connection is closing: what the peer still sends is dropped.
+              Session.FAccumLen := 0;
+              Break;
+            end;
+
+            Parse := TDextIocpHttpParser.TryParseRequestEx(
+              Session.Accum,
+              Session.FAccumLen,
+              MaxHeader,
               Method,
               Path,
               Query,
               HeaderSegments,
               BodyOffset,
-              ContentLength
-            ) then
+              ContentLength,
+              Info
+            );
+            if Parse = hprIncomplete then
+              Break; // Need more data to complete HTTP headers
+            if Parse <> hprOk then
             begin
-              TInterlocked.Increment(FEngine.FTotalRequests);
+              Session.Reject(Parse);
+              Break;
+            end;
+            if (MaxBody > 0) and (ContentLength > MaxBody) then
+            begin
+              Session.Reject(hprOk, 413);
+              Break;
+            end;
 
-              Connection := TDextIocpConnection.Create(
-                IocpOverlapped.Socket, RemoteAddress, RemotePort, LocalPort);
-              RawRequest := TDextIocpRequest.Create(
-                Method, Path, Query, HeaderSegments, Buffer, BodyOffset,
-                RecvRet - BodyOffset, ContentLength);
-              RawResponse := TDextIocpResponse.Create(IocpOverlapped.Socket);
-
-              try
-                if Assigned(FEngine.FOnRequest) then
-                  FEngine.FOnRequest(Connection, RawRequest, RawResponse);
-              finally
-                RawResponse.Close;
-                RawResponse := nil;
-                RawRequest := nil;
-                Connection := nil;
+            if (ContentLength > 0) and ((Session.FAccumLen - BodyOffset) < ContentLength) then
+            begin
+              // Need more data for the body; a client that asked for it waits
+              // for 100 Continue before sending it (RFC 9110 10.1.1).
+              if Info.ExpectContinue and not Session.FContinueSent then
+              begin
+                Session.SendRaw('HTTP/1.1 100 Continue'#13#10#13#10);
+                Session.FContinueSent := True;
               end;
+              Break;
+            end;
+            Session.FContinueSent := False;
+            // Close after this response: asked by the client, HTTP/1.0 without
+            // keep-alive, or keep-alive turned off in the options.
+            CloseAfter := Info.ConnectionClose or (Info.Http10 and not Info.ConnectionKeepAlive) or
+              not FEngine.FOptions.KeepAlive;
+
+            ReqBodyLen := Session.FAccumLen - BodyOffset;
+            if (ContentLength >= 0) and (ReqBodyLen > ContentLength) then
+              ReqBodyLen := ContentLength;
+
+            TInterlocked.Increment(FEngine.FTotalRequests);
+
+            // The request and response objects of the connection are reused
+            // (their Init methods) when only the session still holds them.
+            if (Session.FReqObj <> nil) and (Session.FReqObj.RefCount = 1) then
+            begin
+              // Only the session holds it: the previous request is over.
+              Session.FReqObj.Init(Method, Path, Query, HeaderSegments,
+                Session.Accum, BodyOffset, ReqBodyLen, ContentLength);
+              RawRequest := Session.FReqIntf;
+            end
+            else
+            begin
+              ReqObj := TDextIocpRequest.Create(
+                Method, Path, Query, HeaderSegments,
+                Session.Accum, BodyOffset, ReqBodyLen, ContentLength
+              );
+              RawRequest := ReqObj;
+              Session.FReqObj := ReqObj;
+              Session.FReqIntf := RawRequest;
+            end;
+            if (Session.FRespObj <> nil) and (Session.FRespObj.RefCount = 1) then
+            begin
+              Session.FRespObj.Init(Session.Socket);
+              RespObj := Session.FRespObj;
+              RawResponse := Session.FRespIntf;
+            end
+            else
+            begin
+              RespObj := TDextIocpResponse.Create(Session.Socket);
+              RawResponse := RespObj;
+              Session.FRespObj := RespObj;
+              Session.FRespIntf := RawResponse;
+            end;
+            RespObj.FSkip := Session.FSkip;
+            if CloseAfter then
+              RespObj.SetHeader('Connection', 'close')
+            else if Info.Http10 then
+              RespObj.SetHeader('Connection', 'keep-alive');
+            try
+              if Assigned(FEngine.FOnRequest) then
+                FEngine.FOnRequest(Session.ConnIntf, RawRequest, RawResponse);
+            finally
+              RawResponse.Close;
+              RawResponse := nil;
+              RawRequest := nil;
+            end;
+
+            if CloseAfter then
+            begin
+              Session.BeginClose;
+              Break;
+            end;
+
+            ConsumeLen := BodyOffset;
+            if ContentLength > 0 then
+              Inc(ConsumeLen, Integer(ContentLength));
+
+            if ConsumeLen >= Session.FAccumLen then
+            begin
+              Session.FAccumLen := 0;
+              // Kept for the next request, unless a large body made it grow.
+              if Length(Session.FAccum) > 65536 then
+                Session.Accum := nil;
+              Break;
+            end
+            else
+            begin
+              Move(Session.FAccum[ConsumeLen], Session.FAccum[0], Session.FAccumLen - ConsumeLen);
+              Dec(Session.FAccumLen, ConsumeLen);
             end;
           end;
+        end;
 
-          closesocket(IocpOverlapped.Socket);
-          TInterlocked.Decrement(FEngine.FActiveConnections);
+        // Keep-alive: post next async read on this connection
+        if not Session.PostRecv then
+        begin
+          Session.Free;
           Dispose(IocpOverlapped);
         end;
+      end;
+
+      ioWrite:
+      begin
+        FreeWriteOverlapped(IocpOverlapped);
+        Continue;
       end;
     end;
   end;
@@ -980,23 +1574,30 @@ var
   Bytes: DWORD;
   GuidAcceptEx: TGUID;
   GuidGetSockAddrs: TGUID;
+  PtrAcceptEx: Pointer;
+  PtrGetSockAddrs: Pointer;
 begin
   Socket := WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, nil, 0, WSA_FLAG_OVERLAPPED);
   if Socket = INVALID_SOCKET then
-    raise EOSError.Create('Failed to create temporary socket');
+    raise EOSError.Create('Failed to create temporary socket: ' + IntToStr(WSAGetLastError));
 
   try
     GuidAcceptEx := WSAID_ACCEPTEX;
+    PtrAcceptEx := nil;
     if WSAIoctl(Socket, SIO_GET_EXTENSION_FUNCTION_POINTER, @GuidAcceptEx,
-      SizeOf(GuidAcceptEx), @FAcceptEx, SizeOf(Pointer), Bytes, nil, nil) <> 0 then
+      SizeOf(GuidAcceptEx), @PtrAcceptEx, SizeOf(PtrAcceptEx), Bytes, nil, nil) <> 0 then
       raise EOSError.Create('WSAIoctl(WSAID_ACCEPTEX) failed with error code: ' +
         IntToStr(WSAGetLastError));
 
     GuidGetSockAddrs := WSAID_GETACCEPTEXSOCKADDRS;
+    PtrGetSockAddrs := nil;
     if WSAIoctl(Socket, SIO_GET_EXTENSION_FUNCTION_POINTER, @GuidGetSockAddrs,
-      SizeOf(GuidGetSockAddrs), @FGetAcceptExSockaddrs, SizeOf(Pointer), Bytes, nil, nil) <> 0 then
+      SizeOf(GuidGetSockAddrs), @PtrGetSockAddrs, SizeOf(PtrGetSockAddrs), Bytes, nil, nil) <> 0 then
       raise EOSError.Create('WSAIoctl(WSAID_GETACCEPTEXSOCKADDRS) failed with error code: ' +
         IntToStr(WSAGetLastError));
+
+    FAcceptEx := TAcceptEx(PtrAcceptEx);
+    FGetAcceptExSockaddrs := TGetAcceptExSockaddrs(PtrGetSockAddrs);
   finally
     closesocket(Socket);
   end;
@@ -1010,25 +1611,49 @@ var
   AcceptSocket: TSocket;
   Overlapped: PIocpOverlapped;
   BytesReceived: DWORD;
+  Ret: BOOL;
+  Attempt: Integer;
 begin
-  AcceptSocket := WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, nil, 0, WSA_FLAG_OVERLAPPED);
-  if AcceptSocket = INVALID_SOCKET then Exit;
+  if not FRunning then Exit;
 
-  New(Overlapped);
-  FillChar(Overlapped^, SizeOf(TIocpOverlapped), 0);
-  Overlapped.OpType := ioAccept;
-  Overlapped.Socket := AcceptSocket;
+  // Backpressure check against MaxConnections option
+  if (FOptions.MaxConnections > 0) and (FActiveConnections >= FOptions.MaxConnections) then
+    Exit;
 
-  FAcceptEx(
-    FListenSocket,
-    AcceptSocket,
-    @Overlapped.Buffer[0],
-    0,
-    SizeOf(TSockAddrIn) + 16,
-    SizeOf(TSockAddrIn) + 16,
-    BytesReceived,
-    POverlapped(Overlapped)
-  );
+  for Attempt := 1 to 50 do
+  begin
+    if not FRunning then Exit;
+
+    AcceptSocket := WSASocket(AF_INET, SOCK_STREAM, IPPROTO_TCP, nil, 0, WSA_FLAG_OVERLAPPED);
+    if AcceptSocket = INVALID_SOCKET then
+    begin
+      Sleep(1);
+      Continue;
+    end;
+
+    New(Overlapped);
+    FillChar(Overlapped^, SizeOf(TIocpOverlapped), 0);
+    Overlapped.OpType := ioAccept;
+    Overlapped.Socket := AcceptSocket;
+
+    Ret := FAcceptEx(
+      FListenSocket,
+      AcceptSocket,
+      @Overlapped.AddrBuffer[0],
+      0,
+      SizeOf(TSockAddrIn) + 16,
+      SizeOf(TSockAddrIn) + 16,
+      BytesReceived,
+      POverlapped(Overlapped)
+    );
+
+    if Ret or (WSAGetLastError = WSA_IO_PENDING) then
+      Exit;
+
+    Dispose(Overlapped);
+    closesocket(AcceptSocket);
+    Sleep(1);
+  end;
 end;
 
 procedure TDextIocpEngine.Start;
@@ -1036,6 +1661,7 @@ var
   Addr: TSockAddrIn;
   i: Integer;
   ThreadCount: Integer;
+  InitialAccepts: Integer;
   Worker: TDextIocpWorker;
   Affinity: TDextProcessorGroupAffinity;
 begin
@@ -1073,7 +1699,11 @@ begin
   FRunning := True;
 
   // Queue initial accept operations
-  for i := 1 to 10 do
+  InitialAccepts := 1024;
+  if (FOptions.MaxConnections > 0) and (InitialAccepts > FOptions.MaxConnections) then
+    InitialAccepts := FOptions.MaxConnections;
+
+  for i := 1 to InitialAccepts do
     QueueAccept;
 
   // Start Worker Threads
@@ -1094,6 +1724,9 @@ procedure TDextIocpEngine.Stop(AGracefulTimeoutMs: Integer);
 var
   I: Integer;
   Worker: TDextIocpWorker;
+  BytesTransferred: DWORD;
+  CompletionKey: ULONG_PTR;
+  IocpOverlapped: PIocpOverlapped;
 begin
   if not FRunning then Exit;
 
@@ -1105,18 +1738,18 @@ begin
     FListenSocket := INVALID_SOCKET;
   end;
 
-  if FIocp <> 0 then
-  begin
-    // Wake up all threads
-    for I := 0 to FWorkers.Count - 1 do
-      PostQueuedCompletionStatus(FIocp, 0, 0, nil);
-  end;
-
-  // Stop threads
+  // Signal termination to all workers
   for I := 0 to FWorkers.Count - 1 do
   begin
     Worker := TDextIocpWorker(FWorkers[I]);
     Worker.Terminate;
+  end;
+
+  if FIocp <> 0 then
+  begin
+    // Post sentinels to wake up and terminate all worker threads
+    for I := 0 to FWorkers.Count - 1 do
+      PostQueuedCompletionStatus(FIocp, 0, 0, nil);
   end;
 
   for I := 0 to FWorkers.Count - 1 do
@@ -1129,6 +1762,35 @@ begin
 
   if FIocp <> 0 then
   begin
+    // Drain any remaining completions in the port (such as cancelled AcceptEx requests)
+    repeat
+      BytesTransferred := 0;
+      CompletionKey := 0;
+      IocpOverlapped := nil;
+      GetQueuedCompletionStatus(FIocp, BytesTransferred, CompletionKey, POverlapped(IocpOverlapped), 0);
+      if IocpOverlapped <> nil then
+      begin
+        case IocpOverlapped.OpType of
+          ioAccept:
+          begin
+            if IocpOverlapped.Socket <> INVALID_SOCKET then
+              closesocket(IocpOverlapped.Socket);
+            Dispose(IocpOverlapped);
+          end;
+          ioWrite:
+          begin
+            if Assigned(IocpOverlapped.Data) then
+              FreeMem(IocpOverlapped.Data);
+            Dispose(IocpOverlapped);
+          end;
+          ioRead:
+          begin
+            Dispose(IocpOverlapped);
+          end;
+        end;
+      end;
+    until IocpOverlapped = nil;
+
     CloseHandle(FIocp);
     FIocp := 0;
   end;

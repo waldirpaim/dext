@@ -87,6 +87,7 @@ See the **[Delphi Compatibility Matrix](Delphi_Compatibility_Matrix.md)** for fe
 - **Dates in JSON** — with `TDateFormat.ISO8601` (the default) every serializer writes RFC 3339: a `TDateTime` as local time with its UTC offset `"2026-07-15T10:30:00.000+02:00"`, a `TDate` as `"2026-07-15"`, a `TTime` as `"10:30:00.000"`; reading converts `Z` and offsets to local time. `DateFormat` is used by `CustomFormat`. Functions in `Dext.Core.DateUtils`: `FormatJsonDateTime`, `FormatJsonDate`, `FormatJsonTime`, `TryParseJsonDateTime`, `TryParseJsonTime`.
 - **TJsonBuilder** — Fluent builder for programmatic JSON construction without strings.
 - **Attributes** — `[JsonName]` (rename field), `[JsonIgnore]` (exclude field when writing and reading; `TJsonIgnoreMode.OnWrite`/`OnRead` for one direction only), `[JsonPublishedOnly]` (only published properties, both directions), `[JsonCaseStyle]` (class-level override).
+- **Parser Nesting Depth Limit** (`MaxDepth`) — Configurable nesting depth limit for JSON parsers (`TJsonReader` in `DextJsonDataObjects` and `TNextGenJsonParser` in `Dext.Core.Json.NextGen`) to protect against stack overflow attacks (DoS via deeply nested arrays or objects). Default is `DEFAULT_MAX_JSON_DEPTH = 64`. Raises catchable `EJsonParserException` upon exceeding the limit. Configurable via `TJsonSettings.Default.MaxDepth(N)` or `UNLIMITED_JSON_DEPTH = -1`.
 - **Architectural Profiles**:
   - **Dext DOM (IDextJsonNode)** — Optimized for 99% of use cases (REST APIs, Configs). High-speed random access and object manipulation via in-memory tree (DataObjects engine).
   - **Dext UTF-8 (Low-Level Streaming)** — Surgical tool for Big Data. Zero-allocation sequential processing of massive volumes (GBs) with constant memory footprint.
@@ -272,7 +273,7 @@ MVC-style, class-based endpoints discovered by RTTI — the counterpart to Minim
 
 ### 3.4 Routing Engine
 - **Dynamic Parameters** — Routes with `{id}`, `{slug}`, and type constraints.
-- **API Versioning** — `THeaderApiVersionReader`, `TQueryStringApiVersionReader`, `TPathApiVersionReader`, `TCompositeApiVersionReader` (composite strategy). Routing: a route that declares the requested version wins over an unversioned route on the same path, whatever the registration order, and the unversioned route is the fallback; a version that no route on the path serves answers **HTTP 400** `application/problem+json` (`code`: `UnsupportedApiVersion`, or `ApiVersionUnspecified` when no version is sent), not 405.
+- **API Versioning** — `THeaderApiVersionReader`, `TQueryStringApiVersionReader`, `TPathApiVersionReader`, `TCompositeApiVersionReader` (composite strategy). Pluggable `IApiVersionReader` interface integrated directly into the router and configurable on the application pipeline (`App.Builder.UseApiVersionReader(...)` or `TRouteMatcher.Create(Routes, Reader)`). Routing: a route that declares the requested version wins over an unversioned route on the same path, whatever the registration order, and the unversioned route is the fallback; a version that no route on the path serves answers **HTTP 400** `application/problem+json` (`code`: `UnsupportedApiVersion`, or `ApiVersionUnspecified` when no version is sent), not 405.
 - **HTTP QUERY Discovery** — Automatic `OPTIONS` routing generating standard `Allow` and `Accept-Query` headers carrying configured query media types (e.g. `application/jsonpath`).
 - **Radix Tree (Trie) Routing Matching** — Path segment route scanning replaced with an optimized `TRouteNode` tree structure, achieving $O(L)$ path matching complexity (where $L$ is path segment depth) and deterministic route resolution.
 - **Backtracking Segment Traversal** — Fully supports literal matching, path parameters (`{param}`), and wildcard parameters with segment-by-segment backtracking to resolve overlaps.
@@ -675,9 +676,12 @@ In-process **MediatR**-style publish/subscribe (`Dext.Events`). Handlers respect
 
 ## 7. Testing & Quality
 
+> **Maturity:** Framework + `dext test --coverage` = **Stable**; IDE Explorer / gutter polish / suite trends = **Evolving** (#1); Sidecar essentials = **Evolving** (parallel); C++Builder / UIA / mutation / contracts = **Planned**.  
+> Canonical public map: [Dext-Testing-Features-Catalog.md](Dext-Testing-Features-Catalog.md).
+
 ### 7.1 Test Runner
 - **CLI Runner** — `dext test` runs the project suite. On Windows, `--coverage` produces HTML/XML plus `dext_coverage.xml` (SonarQube coverage) via Delphi Code Coverage. The live host for the suite is **Dext Test Explorer** (S36 / section 7.7), not an embedded web dashboard.
-- **Fluent Runner API** (`Dext.Testing.Fluent`) — Programmatic configuration: `TTest.Configure.Verbose.RegisterFixtures([...]).Run`. The suite exe already reads `-filter:`, `-category:`, `-fixture:`, `-junit:`, `-html:`, `-json:`.
+- **Fluent Runner API** (`Dext.Testing.Fluent`) — Programmatic configuration: `TTest.Configure.Verbose.RegisterFixtures([...]).Run`. A run that executes no tests fails unless the host calls `AllowEmptyRun`. The suite exe already reads `-filter:`, `-category:`, `-fixture:`, `-junit:`, `-html:`, `-json:`. `dext test` exits with code 1 when the suite fails or when coverage is below `CoverageThreshold`.
 
 ### 7.2 Attribute-Based Runner (`Dext.Testing.Attributes`)
 Write tests without base class inheritance using RTTI metadata.
@@ -690,14 +694,15 @@ Write tests without base class inheritance using RTTI metadata.
   - `[Ignore('Reason')]`, `[Skip('Reason')]` — Skip tests.
   - `[Explicit]` — Tests run only when explicitly selected.
   - `[Category('Tag')]`, `[Trait('Name', 'Value')]` — Categorization and filtering.
-  - `[MaxTime(ms)]` — Warning if the test exceeds the budget (does not fail).
-  - `[Repeat(n)]` — Repeats the method n times.
+  - `[MaxTime(ms)]` — Warning if the test exceeds the budget (does not fail). The clock includes `[Setup]` and the method, and excludes `[TearDown]`.
+  - `[RepeatTest(n)]` and `[&Repeat(n)]` — Repeats the method n times. `Repeat` is a reserved word; `RepeatTest` is the name you write. Each repetition counts in the total, and `[Setup]` runs again.
+  - `[Timeout(ms)]` — Fails the test when the method exceeds the budget. The clock excludes `[Setup]`, `[TearDown]`, `[BeforeAll]` and `[AfterAll]`.
   - `[Priority(n)]` — Execution order (lower number first). Not a CLI filter.
   - `[Platform('Windows, Linux')]` — OS-specific restrictions.
 
 ### 7.3 Fluent Assertions (`Dext.Assertions`)
 Fluent API based on the `Should(Value)` pattern.
-- **Typed Assertions** — Specific methods for `ShouldString`, `ShouldInteger`, `ShouldDouble` (approximation), `ShouldBoolean`, `ShouldDateTime`, `ShouldGuid`, `ShouldUUID`, `ShouldObject`.
+- **Typed Assertions** — Specific methods for `ShouldString`, `ShouldInteger`, `ShouldDouble` (approximation), `ShouldBoolean`, `ShouldDateTime`, `ShouldGuid`, `ShouldUUID`, `ShouldObject`. `Should(TDateTime)`, `Should(TDate)` and `Should(TTime)` return `ShouldDateTime`; `Be` compares to the millisecond.
 - **List/Collection Assertions** — `Should(List).HaveCount(5).Contain(X).OnlyContain(Predicate).AllSatisfy(Predicate)`.
 - **Structural Comparison** — `BeEquivalentTo` for deep object and collection comparison (order-independent).
 - **Soft Asserts** — `Assert.Multiple(procedure ... end)` to collect multiple failures in a block before failing the test.
@@ -731,21 +736,24 @@ Fluent API based on the `Should(Value)` pattern.
 - **Native DUnit2 Integration** (`Dext.Testing.DUnit2`) — Decoupled runner adaptation using proxy interfaces to pipe real-time results and suite hierarchies from DUnit2 frameworks to the Dext Test Explorer.
 - **Test Context Injection** — `ITestContext` injectable via parameter for `WriteLine`, `AttachFile` (screenshots), and execution metadata.
 - **Per-test history in Test Explorer** (`TTelemetryTracker` in `Dext.Testing.Design.DockableForm`) — `{project}\.dext\testing\history.json` (up to 1000 rows). The Details pane flags flaky tests and duration regression. This is not the suite-total JSON.
-- **`TTestHistoryManager`** (`Dext.Testing.History`, `dext_test_history.json`) — Per-**run** totals (passed/failed/skipped/duration, last 50). Only the sidecar dashboard consumes it today. Explorer does not show that series yet — S75 F-10.
+- **Suite-total history in Test Explorer (S75 F-10)** — `{project}\.dext\testing\suite_history.json` (last 50 runs). Explorer records and prints suite trends after each run (`RecordSuiteRun` / `AnalyzeSuiteHistory`).
+- **`TTestHistoryManager`** (`Dext.Testing.History`, `dext_test_history.json`) — Per-**run** totals for the sidecar dashboard path (parallel format).
 - **OpenTelemetry Test Telemetry** (`Dext.Testing.Listeners.Telemetry`) — Integrated telemetry listener piping test execution metrics (`test_duration_ms`, `test_count_passed`, `test_count_failed`) to OpenTelemetry collectors.
 
 ### 7.7 RAD Studio Expert & IDE Integration (`Dext.Testing.Design.*`)
 - **Dext Test Explorer Dockable Window** (`Dext.Testing.Design.DockableForm`) — Native dockable window in RAD Studio displaying interactive test tree, status filters, and search. Per-test history in Details (flaky / duration). Suite totals across runs: S75 F-10.
 - **Gutter Margin Icons** (`Dext.Testing.Design.Gutter`) — Interactive visual icons in the left code editor margin (green checkmark for pass, red cross for failure).
 - **Embedded Local IDE HTTP/SSE Server** (`Dext.Testing.Design.Server`) — Real-time event streaming server embedded in the Expert receiving test execution streams without BPL coupling.
-- **Code Coverage Visualizer** (`Dext.Testing.Design.Coverage`) — Direct editor highlighting of lines covered by test runs via AST parsing (`Dext.Testing.Design.AST`).
+- **Code Coverage Visualizer** (`Dext.Testing.Design.Coverage`) — Editor gutter highlighting of covered/uncovered/partial lines; notifiers registered with OTA lifetime cleanup (`RegisterView` / `UnregisterView` / `RefreshActiveViews` via `GetEditBufferIterator`). Ctrl+Alt+C shows covering tests.
+- **C++ line coverage on Win64x** (`Dext.Testing.Design.Coverage.Runner`) — A `.cbproj` on Win64x (`bcc64x`) instruments with `-fprofile-instrument=clang`, `-fcoverage-mapping` and `-lclang_rt.profile-x86_64`. After the run, LLVM 20 `llvm-cov` exports LCOV and the same gutter paints it. Other `.cbproj` platforms hide the coverage UI. Win32 and classic Win64 do not get line coverage. Manual expert install: [Test Explorer](Book/08-testing/test-explorer.md).
+- **Tagged console log** — Explorer console prefixes lines with `[PASS]` / `[FAIL]` / `[SKIP]` / `[WARN]` / `[INFO]` for scannable output (RichEdit color polish still Evolving).
 
 ### 7.8 Scale and Rigor
 Dext is continuously validated by a massive testing infrastructure to ensure integrity across its subsystems:
 
 - **Engineering Statistics** — The project exceeds **200,000 lines of pure Pascal code** (excluding templates and documentation), reflecting a massive investment in stability and high-level abstractions.
-- **Massive Coverage** — Hundreds of test suites with thousands of individual assertions validating everything from the Core (Memory, Collections) to complex Web and ORM integrations.
-- **Multi-DB Matrix (ORM)** — The persistence engine is exhaustively tested across a real matrix of 5 databases: PostgreSQL, SQL Server, MySQL, SQLite, and Firebird.
+- **Massive Coverage** — Hundreds of test suites with thousands of individual assertions validating everything from the Core (Memory, Collections) to complex Web and ORM integrations. Suite coverage runs via **`dext test --coverage`** (Stable); IDE gutter visualization is Evolving (polish).
+- **Multi-DB Matrix (ORM)** — Persistence drivers are **Stable** across PostgreSQL, SQL Server, MySQL, SQLite, Oracle, Firebird, and **InterBase**. Docker harness for integration tests: `infra/tests` (Preview).
 - **Stress & Concurrency Testing** — Validation of concurrent collections, channels, and async tasks under high load to ensure no Race Conditions.
 - **Field Evidence** — Framework validated in real-world projects deployed on **AWS and Azure**, with fiscal management systems processing peaks of **~800,000 daily requests**.
 - **CI/CD** — JUnit / xUnit / TRX / HTML / JSON reports and SonarQube coverage (`dext_coverage.xml`) for Azure DevOps and GitHub Actions pipelines.

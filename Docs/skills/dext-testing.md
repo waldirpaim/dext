@@ -70,8 +70,15 @@ type
     [TestCase(1, 2, 3)]    // Parameters: A=1, B=2, Expected=3
     [TestCase(10, 5, 15)]
     procedure Should_Add_WithParams(A, B, Expected: Integer);
+
+    [Test]
+    [RepeatTest(3)]        // Repeat is reserved; [&Repeat(3)] is the .NET spelling
+    [Timeout(200)]         // Counts only this method, not [Setup] or [TearDown]
+    procedure Should_Finish;
   end;
 ```
+
+`[MaxTime(ms)]` warns and still passes. Its clock includes `[Setup]`. `[Timeout]` fails the test. A run that executes no tests fails unless the host calls `AllowEmptyRun` before `Run`. `dext test` exits with code 1 when the suite fails or coverage is below `CoverageThreshold`.
 
 ## Mocking with `Mock<T>`
 
@@ -115,26 +122,28 @@ begin
   FMockRepo.Setup.Returns(User).When.FindById(Arg.Any<Integer>);
 
   // Act
-  var Result := FService.GetById(1);
+  User := FService.GetById(1);
 
   // Assert
-  Should(Result).NotBeNil;
-  Should(Result.Name).Be('Alice');
+  Should(User).NotBeNil;
+  Should(User.Name).Be('Alice');
 
   // Verify
   FMockRepo.Received(Times.Once).FindById(1);
 end;
 
 procedure TUserServiceTests.GetUser_ReturnsNil_WhenNotFound;
+var
+  User: TUser;
 begin
   // Arrange
   FMockRepo.Setup.Returns(nil).When.FindById(Arg.Any<Integer>);
 
   // Act
-  var Result := FService.GetById(999);
+  User := FService.GetById(999);
 
   // Assert
-  Should(Result).BeNil;
+  Should(User).BeNil;
 end;
 ```
 
@@ -169,8 +178,8 @@ FMock.Received(Times.Never).MethodName(Arg.Any<T>);
 FMock.Received(Times.AtLeast(2)).MethodName(Arg.Any<T>);
 FMock.Received(Times.Exactly(3)).MethodName(Arg.Any<T>);
 
-// Access the interface instance
-var Instance := FMock.Instance;  // IUserRepository
+// Access the interface instance. Declare Instance: IUserRepository.
+Instance := FMock.Instance;
 ```
 
 ## Fluent Assertions (`Should`)
@@ -209,16 +218,24 @@ Should(Obj).BeAssignableTo<IPerson>;
 Should(Obj1).BeEquivalentTo(Obj2);
 Should(User).HaveProperty('Name').WithValue('Alice');
 
+// Dates. Be compares to the millisecond. ShouldDate is the named alternative.
+Should(DueDate).Be(Agreed);
+Should(IssuedAt).BeBefore(DueDate);
+
 // Exceptions
 Should.Raise<EArgumentException>(procedure begin Svc.BadCall end);
 Should.RaiseAny(procedure begin Svc.BadCall end);
 Should.NotRaise(procedure begin Svc.ValidCall end);
 
 // Smart assertions (strongly typed, with Prototype)
-var u := Prototype.Entity<TUser>;
-Should(User).HaveValue(u.Name, 'Alice');
-Should(User).HaveValue(u.Age, 30);
-Users.Should.AllMatch(u.Age > 0);
+var
+  UserShape: TUser;
+begin
+  UserShape := Prototype.Entity<TUser>;
+  Should(User).HaveValue(UserShape.Name, 'Alice');
+  Should(User).HaveValue(UserShape.Age, 30);
+  Users.Should.AllMatch(UserShape.Age > 0);
+end;
 ```
 
 ## `Assert` (Classic Style)
@@ -269,8 +286,10 @@ end;
 [TestCase(1, 2, 3)]
 [TestCase(10, -5, 5)]
 procedure Should_Add(A, B, Expected: Integer);
+var
+  Calc: TCalculator;
 begin
-  var Calc := TCalculator.Create;
+  Calc := TCalculator.Create;
   try
     Should(Calc.Add(A, B)).Be(Expected);
   finally
@@ -356,7 +375,18 @@ dext test --coverage                   # With code coverage
 dext test --html --output report.html  # HTML report
 ```
 
-Or via Delphi IDE: Run the test console project directly.
+Or via Delphi IDE: Run the test console project directly. The docked runner is the **Dext Test Explorer**.
+
+## Dext Test Explorer
+
+Install from source. We are still deciding whether to ship a prebuilt DLL: it is not digitally signed, and a development certificate has a cost. The steps are in `Docs/Book/08-testing/test-explorer.md` (Portuguese: `Docs/Book.pt-br/08-testes/test-explorer.md`).
+
+- Close RAD Studio, build `Apps/TestExplorerExpert/Dext.Testing.Design.ExpertLib.dproj` (Win32, or Win64 for the 64-bit IDE), then run `Installers/DextTestExplorer/Install-DextTestExplorer.ps1 -StudioVersion 37.0`.
+- Delphi line coverage needs a detailed MAP and **Collect code coverage**. The tool is Delphi Code Coverage.
+- C++ line coverage is **Win64x only** (`bcc64x`). On any other `.cbproj` platform the Explorer hides the coverage checkbox, menu and tab, and the run log says Win32 and classic Win64 do not support code coverage.
+- Win64x compiler options that reach `bcc64x -cc1`: `-fprofile-instrument=clang -fcoverage-mapping`. Linker: `-lclang_rt.profile-x86_64`. After the run the Explorer reads LCOV from LLVM 20 `llvm-cov`. RAD Studio does not ship `llvm-cov`. Do not use `-fprofile-instr-generate` on the MSBuild `-cc1` line.
+- Do not wrap a C++ exe with Delphi Code Coverage. The C++ map has no line table. Do not embed a profiler for classic Win32 or Win64. An integrated profiler is only an idea.
+- This is not an Embarcadero feature. Do not describe the C++ expert as finished support.
 
 ## Integration Testing — WebApplicationFactory (S66 / S68)
 
@@ -430,12 +460,14 @@ Compare complex objects against a saved JSON baseline instead of writing dozens 
 ```pascal
 [Test]
 procedure TestComplexReport;
+var
+  Report: TReport;
 begin
-  var Result := Service.GenerateReport(123);
+  Report := Service.GenerateReport(123);
 
   // First run: creates __snapshots__/MyTests.TestComplexReport.json
   // Subsequent runs: compares against the saved file
-  Result.MatchSnapshot;
+  Report.MatchSnapshot;
 end;
 ```
 
@@ -510,8 +542,13 @@ List.Should.BeEmpty;
 List.Should.Contain(Item);
 List.Should.ContainOnly(Item1, Item2);
 List.Should.BeOrdered;
-var u := Prototype.Entity<TUser>;
-Users.Should.AllMatch(u.Age > 0);
+
+var
+  UserShape: TUser;
+begin
+  UserShape := Prototype.Entity<TUser>;
+  Users.Should.AllMatch(UserShape.Age > 0);
+end;
 
 // Objects
 Obj.Should.BeOfType<TUser>;
